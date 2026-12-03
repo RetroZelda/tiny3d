@@ -268,6 +268,8 @@ namespace T3DM
     bool createBVH{false};
     bool verbose{false};
     bool ignoreTransforms{false};
+    // order the triangles of a mesh without bones by position before it is cut into parts (see writer.cpp)
+    bool spatialOrder{true};
     std::string assetPath{};
     std::string assetPathFull{};
     std::filesystem::path projectPath{};

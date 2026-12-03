@@ -14,6 +14,7 @@
 
 #include "binaryFile.h"
 #include "converter/converter.h"
+#include "parser/rdp.h"
 #include "optimizer/optimizer.h"
 
 namespace fs = std::filesystem;
@@ -64,6 +65,85 @@ namespace {
   }
 }
 
+namespace
+{
+  // A mesh is cut into parts of up to MAX_VERTEX_COUNT vertices by chunkUpModel(), which seeds each part with the next
+  // triangle in order and fills it with the triangles that share its vertices. A mesh made of loose pieces (a level
+  // built from blocks) runs out of shared vertices often, and the next seed in the file's order can be anywhere in it:
+  // such parts span the whole mesh, and an engine that culls by part (its box against the view) can skip none of them.
+  // Ordering the triangles by position first, a median split along the longest axis of their centres down to a few
+  // triangles, makes the seeds walk the mesh, so a part holds triangles that lie together. Connected triangles still
+  // join a part first; only the order the seeds come in changes.
+  void orderTrianglesSpatially(std::vector<T3DM::TriangleT3D> &tris)
+  {
+    struct Item { float c[3]; uint32_t idx; };
+    std::vector<Item> items(tris.size());
+    for(uint32_t i = 0; i < tris.size(); ++i) {
+      for(int a = 0; a < 3; ++a) {
+        items[i].c[a] = (tris[i].vert[0].pos[a] + tris[i].vert[1].pos[a] + tris[i].vert[2].pos[a]) / 3.0f;
+      }
+      items[i].idx = i;
+    }
+    constexpr size_t LEAF = 4;
+    std::vector<std::pair<size_t, size_t>> stack{{0, items.size()}};
+    while(!stack.empty()) {
+      auto [begin, end] = stack.back();
+      stack.pop_back();
+      if(end - begin <= LEAF) continue;
+      float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+      for(size_t i = begin; i < end; ++i) {
+        for(int a = 0; a < 3; ++a) {
+          lo[a] = std::min(lo[a], items[i].c[a]);
+          hi[a] = std::max(hi[a], items[i].c[a]);
+        }
+      }
+      int axis = 0;
+      for(int a = 1; a < 3; ++a) if(hi[a] - lo[a] > hi[axis] - lo[axis]) axis = a;
+      if(hi[axis] - lo[axis] <= 0.0f) continue;
+      const size_t mid = begin + (end - begin) / 2;
+      std::nth_element(items.begin() + begin, items.begin() + mid, items.begin() + end,
+        [axis](const Item &x, const Item &y) { return x.c[axis] < y.c[axis]; });
+      // second half pushed first: the first half comes out first, depth first
+      stack.push_back({mid, end});
+      stack.push_back({begin, mid});
+    }
+    std::vector<T3DM::TriangleT3D> ordered;
+    ordered.reserve(tris.size());
+    for(const auto &it : items) ordered.push_back(tris[it.idx]);
+    tris = std::move(ordered);
+  }
+
+  // a mesh whose triangles may be put in any order: no bones (skinned parts are split by bone), and not blended
+  // (a blended mesh draws its triangles in the order they come)
+  bool canOrderSpatially(const T3DM::T3DMData &t3dm, const T3DM::Model &model)
+  {
+    for(const auto &tri : model.triangles) {
+      for(const auto &v : tri.vert) if(v.boneIndex >= 0) return false;
+    }
+    auto mat = t3dm.materials.find(model.materialName);
+    if(mat != t3dm.materials.end() && mat->second.blendMode == RDP::BLEND::MULTIPLY) return false;
+    return true;
+  }
+
+  // how far a mesh's parts spread: the sum over its parts of their vertex count times the longest side of their box
+  // (lower: a part left out by the view takes fewer vertices with it, a part in view brings fewer it does not need)
+  double partSpread(const T3DM::ModelChunked &m)
+  {
+    double spread = 0.0;
+    for(const auto &c : m.chunks) {
+      int lo[3] = {32767, 32767, 32767}, hi[3] = {-32768, -32768, -32768};
+      for(uint32_t v = c.vertexOffset; v < c.vertexOffset + c.vertexCount; ++v) {
+        for(int a = 0; a < 3; ++a) {
+          lo[a] = std::min<int>(lo[a], m.vertices[v].pos[a]);
+          hi[a] = std::max<int>(hi[a], m.vertices[v].pos[a]);
+        }
+      }
+      spread += (double)c.vertexCount * std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 0});
+    }
+    return spread;
+  }
+}
+
 void T3DM::writeT3DM(
   const Config &config,
   const T3DMData &t3dm,
@@ -83,7 +163,17 @@ void T3DM::writeT3DM(
   std::vector<ModelChunked> modelChunks{};
   modelChunks.reserve(t3dm.models.size());
   for(const auto & model : t3dm.models) {
-    auto chunks = chunkUpModel(model);
+    ModelChunked chunks;
+    if(config.spatialOrder && canOrderSpatially(t3dm, model)) {
+      Model ordered = model;
+      orderTrianglesSpatially(ordered.triangles);
+      chunks = chunkUpModel(ordered);
+      // not always better: a small mesh of connected pieces (a room) can come out more compact in its own order
+      ModelChunked inOrder = chunkUpModel(model);
+      if(partSpread(inOrder) < partSpread(chunks)) chunks = std::move(inOrder);
+    } else {
+      chunks = chunkUpModel(model);
+    }
     if(config.verbose) {
       printf("[%s] Vertices out: %ld\n", model.name.c_str(), chunks.vertices.size());
     }
